@@ -1,5 +1,5 @@
 /*
- * bootmenu.c - Native DRM/KMS (/dev/dri/card0) + /dev/fb0 fallback + touch
+ * bootmenu.c - (v2.6: + custom offline charger screen, --charger) Native DRM/KMS (/dev/dri/card0) + /dev/fb0 fallback + touch
  * GRUB-style boot menu & Advanced Power Submenu for Lanix Ilium Pad E7
  * (Rockchip RK3126C, 1024x600 LVDS, gslX680-d708 touch).
  *
@@ -2240,6 +2240,960 @@ static int run_live_menu(const MenuConfig *cfg) {
 }
 #endif /* !HOST_PREVIEW */
 
+/* ========================================================================
+ *  v2.6: CUSTOM OFFLINE CHARGER SCREEN (androidboot.mode=charger)
+ *  Reuses the proven v2.5 display backends (DRM dumb buffers / fb0 with
+ *  fb_var_screeninfo stride/bpp/offsets), 8x8 font, RGB battery gradient,
+ *  gslX680 touch decoder, key devices and brightness persistence.
+ *  NEVER blanks fb0 (no blank=1 / FBIOBLANK): "screen off" = backlight 0 +
+ *  black framebuffer, so the gslX680 touch IC never suspends.
+ *  Exit codes: 10 = Encender / Power held -> init continues to bootmenu
+ *              11 = charger unplugged 10 s -> init powers off
+ *              12 = display unavailable -> init falls back to stock charger
+ * ======================================================================== */
+#define EXIT_CHARGER_BOOT      10
+#define EXIT_CHARGER_POWEROFF  11
+#define EXIT_CHARGER_NODISP    12
+
+#define CHG_BL_MIN        12     /* 10 % of hardware max 128 */
+#define CHG_BL_MAX        128
+#define CHG_BL_STEP       6
+#define CHG_AUTO_OFF_MS   20000
+#define CHG_UNPLUG_MS     10000
+#define CHG_POWER_HOLD_MS 1800   /* v2.6.2: hold Power >= 1.8 s -> boot */
+#define CHG_POWER_SHORT_MS 1500  /* v2.6.2: release before 1.5 s -> short press (toggle screen) */
+
+/* v2.6.2: screen timeout in seconds: 5, 10, 15, 20, 0 = siempre encendida */
+
+typedef enum {
+    CHGB_NONE = 0,
+    CHGB_BRIGHT_DOWN = 1,
+    CHGB_BRIGHT_UP = 2,
+    CHGB_MODE = 3,
+    CHGB_POWER_ON = 4,
+    CHGB_SCREEN_OFF = 5,
+} ChgBtn;
+
+typedef struct {
+    Rect bright_down;
+    Rect bright_up;
+    Rect mode;
+    Rect screen_off;
+    Rect power_on;
+} ChgLayout;
+
+typedef struct {
+    BatteryInfo bat;
+    char status[24];        /* raw battery status string */
+    int  voltage_mv;        /* -1 unknown */
+    int  current_ma;        /* 0 unknown / zero (not shown) */
+    int  temp_dc;           /* deci-degrees C; -10000 unknown */
+    int  plugged;           /* 1 plugged, 0 unplugged, -1 unknown */
+    bool full;
+} ChargerInfo;
+
+static int g_chg_brightness = BL_HW_DEFAULT;
+static int g_chg_timeout_s = 20;   /* 5/10/15/20, 0 = siempre encendida */
+
+static int chg_timeout_normalize(int v) {
+    if (v == 0 || v == 5 || v == 10 || v == 15 || v == 20) return v;
+    return 20;
+}
+
+static int chg_timeout_next(int v) {
+    switch (v) {
+    case 5:  return 10;
+    case 10: return 15;
+    case 15: return 20;
+    case 20: return 0;
+    case 0:
+    default: return 5;
+    }
+}
+
+static void chg_timeout_label(int v, char *buf, size_t sz, bool long_form) {
+    if (v == 0) snprintf(buf, sz, "Siempre encendida");
+    else if (long_form) snprintf(buf, sz, "Auto-apagado (%ds)", v);
+    else snprintf(buf, sz, "%d s", v);
+}
+
+static int chg_brightness_clamp(int v) {
+    if (v < CHG_BL_MIN) return CHG_BL_MIN;
+    if (v > CHG_BL_MAX) return CHG_BL_MAX;
+    return v;
+}
+
+static int chg_brightness_percent(int hw) {
+    hw = chg_brightness_clamp(hw);
+    return (hw * 100 + CHG_BL_MAX / 2) / CHG_BL_MAX;
+}
+
+/* Parse "NN" / "brightness=NN" without the menu's 16 minimum. */
+static int chg_brightness_parse(const char *txt) {
+    if (!txt) return -1;
+    const char *p = txt;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (!strncasecmp(p, "brightness", 10)) {
+        p += 10;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '=' && *p != ':') return -1;
+        p++;
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return -1;
+    int v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); if (v > 100000) v = 100000; p++; }
+    return chg_brightness_clamp(v);
+}
+
+static int chg_brightness_load_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return -1;
+    buf[n] = '\0';
+    return chg_brightness_parse(buf);
+}
+
+static int chg_brightness_load_saved(void) {
+    char p1[512], p2[512];
+    brightness_conf_paths(p1, sizeof(p1), p2, sizeof(p2));
+    int v = chg_brightness_load_file(p1);
+    if (v < 0) v = chg_brightness_load_file(p2);
+    return v;
+}
+
+/* Atomic text save: <path>.tmp -> fflush -> fsync -> fclose -> rename */
+static bool atomic_write_text(const char *path, const char *text) {
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return false;
+    fputs(text, f);
+    bool ok = (fflush(f) == 0);
+    if (ok && fsync(fileno(f)) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { unlink(tmp); return false; }
+    if (rename(tmp, path) != 0) { unlink(tmp); return false; }
+    return true;
+}
+
+static void dir_of(const char *path, char *out, size_t sz) {
+    snprintf(out, sz, "%s", path);
+    char *sl = strrchr(out, '/');
+    if (sl) *sl = '\0';
+}
+
+/* Save text to internal storage if mounted/writable, else microSD fallback.
+ * p1/p2 are the candidate file paths (internal, sd). */
+static bool save_persistent_text(const char *p1, const char *p2, const char *text) {
+    bool env_override = getenv("LANIX_BRIGHTNESS_PRIMARY") != NULL;
+    char d1[512], d2[512];
+    dir_of(p1, d1, sizeof(d1));
+    dir_of(p2, d2, sizeof(d2));
+    if (env_override || path_is_mounted("/mnt_data")) {
+        if (!dir_writable_or_creatable(d1)) mkdir_p_simple(d1);
+        if (dir_writable_or_creatable(d1) && atomic_write_text(p1, text)) return true;
+    }
+    if (env_override || path_is_mounted("/mnt_sd")) {
+        if (!dir_writable_or_creatable(d2)) mkdir_p_simple(d2);
+        if (dir_writable_or_creatable(d2) && atomic_write_text(p2, text)) return true;
+    }
+    return false;
+}
+
+static void chg_mode_conf_paths(char *primary, size_t psz, char *fallback, size_t fsz) {
+    const char *e1 = getenv("LANIX_CHARGER_MODE_PRIMARY");
+    const char *e2 = getenv("LANIX_CHARGER_MODE_FALLBACK");
+    if (e1 && e2) {
+        snprintf(primary, psz, "%s", e1);
+        snprintf(fallback, fsz, "%s", e2);
+        return;
+    }
+    char b1[512], b2[512], d1[512], d2[512];
+    brightness_conf_paths(b1, sizeof(b1), b2, sizeof(b2));
+    dir_of(b1, d1, sizeof(d1));
+    dir_of(b2, d2, sizeof(d2));
+    snprintf(primary, psz, "%.480s/boot_charger_screen.conf", d1);
+    snprintf(fallback, fsz, "%.480s/boot_charger_screen.conf", d2);
+}
+
+/* Returns timeout seconds (0 = always on) or -1 if invalid.
+ * v2.6.2 format: "timeout=NN" or "NN". Backward compatible with v2.6:
+ * "screen=auto" -> 20, "screen=always" -> 0. */
+static int chg_mode_parse(const char *txt) {
+    if (!txt) return -1;
+    if (strstr(txt, "always") || strstr(txt, "siempre")) return 0;
+    if (strstr(txt, "auto")) return 20;
+    const char *p = txt;
+    while (*p && !(*p >= '0' && *p <= '9')) {
+        if (*p == '-') return -1;
+        p++;
+    }
+    if (!*p) return -1;
+    int v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); if (v > 100000) return -1; p++; }
+    if (v == 0 || v == 5 || v == 10 || v == 15 || v == 20) return v;
+    return -1;
+}
+
+static int chg_mode_load_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return -1;
+    buf[n] = '\0';
+    return chg_mode_parse(buf);
+}
+
+static int chg_mode_load_saved(void) {
+    char p1[512], p2[512];
+    chg_mode_conf_paths(p1, sizeof(p1), p2, sizeof(p2));
+    int v = chg_mode_load_file(p1);
+    if (v < 0) v = chg_mode_load_file(p2);
+    return v;
+}
+
+static bool chg_brightness_save(int hw) {
+    char p1[512], p2[512], txt[40];
+    brightness_conf_paths(p1, sizeof(p1), p2, sizeof(p2));
+    snprintf(txt, sizeof(txt), "brightness=%d\n", chg_brightness_clamp(hw));
+    return save_persistent_text(p1, p2, txt);
+}
+
+static bool chg_mode_save(int m) {
+    char p1[512], p2[512];
+    chg_mode_conf_paths(p1, sizeof(p1), p2, sizeof(p2));
+    char txt[32];
+    snprintf(txt, sizeof(txt), "timeout=%d\n", chg_timeout_normalize(m));
+    return save_persistent_text(p1, p2, txt);
+}
+static bool chg_timeout_save(int v) { return chg_mode_save(v); }
+
+/* Charger gradient: red -> orange/yellow -> green -> cyan at 100 % */
+static uint32_t chg_gradient_color(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    static const int stops[5][4] = {
+        {  0, 239,  68,  68 },
+        { 35, 249, 115,  22 },
+        { 60, 250, 204,  21 },
+        { 85,  34, 197,  94 },
+        {100,  34, 211, 238 },
+    };
+    for (int i = 0; i < 4; i++) {
+        if (pct <= stops[i + 1][0]) {
+            int p0 = stops[i][0], p1 = stops[i + 1][0];
+            int t = pct - p0, span = p1 - p0;
+            int r = (stops[i][1] * (span - t) + stops[i + 1][1] * t + span / 2) / span;
+            int g = (stops[i][2] * (span - t) + stops[i + 1][2] * t + span / 2) / span;
+            int b = (stops[i][3] * (span - t) + stops[i + 1][3] * t + span / 2) / span;
+            return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        }
+    }
+    return 0x22D3EEu;
+}
+
+static uint32_t chg_mix(uint32_t a, uint32_t b, int t, int tmax) {
+    if (t < 0) t = 0;
+    if (t > tmax) t = tmax;
+    int r = (int)(((a >> 16) & 255) * (tmax - t) + ((b >> 16) & 255) * t) / tmax;
+    int g = (int)(((a >> 8) & 255) * (tmax - t) + ((b >> 8) & 255) * t) / tmax;
+    int bl = (int)((a & 255) * (tmax - t) + (b & 255) * t) / tmax;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+}
+
+/* ---------------- Telemetry ---------------- */
+static void chg_trim(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ')) s[--n] = '\0';
+}
+
+/* v2.6.3: sysfs root (env LANIX_POWER_SUPPLY_DIR only for host simulation tests) */
+static const char *chg_power_supply_dir(void) {
+    const char *e = getenv("LANIX_POWER_SUPPLY_DIR");
+    return (e && e[0]) ? e : "/sys/class/power_supply";
+}
+
+static void read_charger_info_from(const char *psdir, ChargerInfo *ci) {
+    memset(ci, 0, sizeof(*ci));
+    ci->voltage_mv = -1;
+    ci->temp_dc = -10000;
+    ci->plugged = -1;
+    read_battery_from(psdir, &ci->bat);
+
+    DIR *d = opendir(psdir);
+    if (!d) return;
+    struct dirent *de;
+    int ext_online_seen = 0;   /* external supplies exposing online */
+    int ext_online_any = 0;
+    bool bat_found = false;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char path[512], tbuf[32] = {0}, buf[40] = {0};
+        snprintf(path, sizeof(path), "%s/%s/type", psdir, de->d_name);
+        read_small_file(path, tbuf, sizeof(tbuf));
+        chg_trim(tbuf);
+        bool is_bat = tbuf[0] && strncasecmp(tbuf, "Battery", 7) == 0;
+        bool is_ext = supply_name_is_external(de->d_name, tbuf);
+
+        if (is_ext) {
+            snprintf(path, sizeof(path), "%s/%s/online", psdir, de->d_name);
+            if (read_small_file(path, buf, sizeof(buf))) {
+                ext_online_seen++;
+                if (online_indicates_plugged(buf)) ext_online_any = 1;
+            }
+            snprintf(path, sizeof(path), "%s/%s/status", psdir, de->d_name);
+            if (read_small_file(path, buf, sizeof(buf)) && status_indicates_charging(buf)) ext_online_any = 1;
+        }
+
+        if (is_bat && !bat_found) {
+            snprintf(path, sizeof(path), "%s/%s/capacity", psdir, de->d_name);
+            if (!read_small_file(path, buf, sizeof(buf))) continue;
+            bat_found = true;
+            snprintf(path, sizeof(path), "%s/%s/status", psdir, de->d_name);
+            if (read_small_file(path, buf, sizeof(buf))) {
+                chg_trim(buf);
+                snprintf(ci->status, sizeof(ci->status), "%s", buf);
+            }
+            snprintf(path, sizeof(path), "%s/%s/voltage_now", psdir, de->d_name);
+            if (read_small_file(path, buf, sizeof(buf))) {
+                long v = atol(buf);
+                if (v > 100000) v /= 1000;          /* uV -> mV */
+                if (v >= 1000 && v <= 6000) ci->voltage_mv = (int)v;
+            }
+            snprintf(path, sizeof(path), "%s/%s/current_now", psdir, de->d_name);
+            if (read_small_file(path, buf, sizeof(buf))) {
+                long v = atol(buf);
+                if (v < 0) v = -v;
+                if (v > 20000) v /= 1000;           /* uA -> mA */
+                if (v > 0 && v < 10000) ci->current_ma = (int)v;
+            }
+            snprintf(path, sizeof(path), "%s/%s/temp", psdir, de->d_name);
+            if (read_small_file(path, buf, sizeof(buf))) {
+                long v = atol(buf);
+                if (v > -400 && v < 1000 && (v > 100 || v < -100)) { /* deci-C */ }
+                else if (v >= -40 && v <= 100) v *= 10;              /* plain C */
+                if (v > -400 && v < 1000) ci->temp_dc = (int)v;
+            }
+        }
+    }
+    closedir(d);
+
+    bool st_charging = !strncasecmp(ci->status, "Charging", 8);
+    bool st_full = !strncasecmp(ci->status, "Full", 4);
+    bool st_discharging = !strncasecmp(ci->status, "Discharging", 11);
+    ci->full = st_full || (ci->bat.valid && ci->bat.pct >= 100 && !st_discharging);
+
+    /* v2.6.3: external online AND battery status are combined (logical OR).
+     * v2.6..v2.6.2 treated the external ac/usb online bits as authoritative and
+     * ignored battery status whenever an external supply exposed "online".
+     * On the RK816 the ac/usb "online" bits follow the extcon charger-type
+     * events, which can stay 0 after a quick unplug -> replug while the battery
+     * gauge (updated by the periodic VB_MON plug check) reports Charging/Full.
+     * That kept plugged == 0, so the 10 s unplug countdown never cancelled. */
+    (void)st_full;
+    if (ext_online_any || st_charging || st_full || ci->bat.charging) ci->plugged = 1;
+    else if (ext_online_seen > 0) ci->plugged = 0;
+    else if (st_discharging) ci->plugged = 0;
+    else ci->plugged = -1;
+}
+
+__attribute__((unused)) static void read_charger_info(ChargerInfo *ci) {
+    read_charger_info_from(chg_power_supply_dir(), ci);
+}
+
+/* v2.6.3: unplug -> 10 s poweroff countdown state machine.
+ * Returns remaining ms while counting down, -1 when idle.
+ * *poweroff_now = true exactly when the countdown expires while still unplugged.
+ * plugged == 0 -> start/continue; plugged == 1 -> cancel immediately;
+ * plugged == -1 (unknown) -> never starts, cancels a running countdown (as v2.6.2). */
+typedef struct {
+    long long unplug_since;   /* 0 = no countdown running */
+} ChgCountdown;
+
+static int chg_countdown_step(ChgCountdown *cd, int plugged, long long now,
+                              bool *started, bool *cancelled, bool *poweroff_now) {
+    if (started) *started = false;
+    if (cancelled) *cancelled = false;
+    if (poweroff_now) *poweroff_now = false;
+    if (plugged == 0) {
+        if (cd->unplug_since == 0) {
+            cd->unplug_since = now ? now : 1;
+            if (started) *started = true;
+        }
+        long long el = now - cd->unplug_since;
+        if (el >= CHG_UNPLUG_MS) {
+            if (poweroff_now) *poweroff_now = true;
+            return 0;
+        }
+        return (int)(CHG_UNPLUG_MS - el);
+    }
+    if (cd->unplug_since != 0) {
+        cd->unplug_since = 0;
+        if (cancelled) *cancelled = true;
+    }
+    return -1;
+}
+
+/* ---------------- Layout & rendering ---------------- */
+static ChgLayout chg_layout(int w, int h) {
+    ChgLayout l;
+    int sx = w, sy = h;
+    l.bright_down = (Rect){ (sx * 262) / 1024, (sy * 400) / 600, (sx * 72) / 1024, (sy * 56) / 600 };
+    l.bright_up   = (Rect){ (sx * 690) / 1024, (sy * 400) / 600, (sx * 72) / 1024, (sy * 56) / 600 };
+    /* v2.6.2: three buttons across the bottom row: 304 px each, 24 px gaps, 32 px margins */
+    l.mode        = (Rect){ (sx * 32) / 1024,  (sy * 474) / 600, (sx * 304) / 1024, (sy * 76) / 600 };
+    l.screen_off  = (Rect){ (sx * 360) / 1024, (sy * 474) / 600, (sx * 304) / 1024, (sy * 76) / 600 };
+    l.power_on    = (Rect){ (sx * 688) / 1024, (sy * 474) / 600, (sx * 304) / 1024, (sy * 76) / 600 };
+    return l;
+}
+
+static ChgBtn chg_hit_test(const ChgLayout *l, int x, int y) {
+    if (rect_contains(l->bright_down, x, y)) return CHGB_BRIGHT_DOWN;
+    if (rect_contains(l->bright_up, x, y))   return CHGB_BRIGHT_UP;
+    if (rect_contains(l->mode, x, y))        return CHGB_MODE;
+    if (rect_contains(l->screen_off, x, y))  return CHGB_SCREEN_OFF;
+    if (rect_contains(l->power_on, x, y))    return CHGB_POWER_ON;
+    return CHGB_NONE;
+}
+
+static void chg_fill_round(Canvas *c, int x, int y, int w, int h, int r, uint32_t col) {
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    fill_rect(c, x + r, y, w - 2 * r, h, col);
+    fill_rect(c, x, y + r, r, h - 2 * r, col);
+    fill_rect(c, x + w - r, y + r, r, h - 2 * r, col);
+    for (int dy = 0; dy < r; dy++) {
+        for (int dx = 0; dx < r; dx++) {
+            double cx = r - dx - 0.5, cy = r - dy - 0.5;
+            if (cx * cx + cy * cy <= (double)r * r) {
+                put_px(c, x + dx, y + dy, col);
+                put_px(c, x + w - 1 - dx, y + dy, col);
+                put_px(c, x + dx, y + h - 1 - dy, col);
+                put_px(c, x + w - 1 - dx, y + h - 1 - dy, col);
+            }
+        }
+    }
+}
+
+static void draw_big_battery(Canvas *c, int cx, int cy, const ChargerInfo *ci, long long anim_ms) {
+    int bw = 440, bh = 196, t = 8, nub_w = 18, nub_h = 76;
+    int bx = cx - (bw + nub_w) / 2;
+    int by = cy - bh / 2;
+    int pct = ci->bat.valid ? ci->bat.pct : 0;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    bool charging = ci->bat.charging && !ci->full && ci->plugged != 0;
+    uint32_t col = chg_gradient_color(pct);
+
+    /* soft outer glow while charging (subtle pulse) */
+    if (charging) {
+        int ph = (int)(anim_ms % 2400);
+        int tri = ph < 1200 ? ph : 2400 - ph;          /* 0..1200 */
+        uint32_t glow = chg_mix(COL_BG, col, 120 + tri / 10, 1000);
+        chg_fill_round(c, bx - 8, by - 8, bw + nub_w + 16, bh + 16, 26, glow);
+    }
+    chg_fill_round(c, bx, by, bw, bh, 20, COL_TEXT_SUB);
+    chg_fill_round(c, bx + t, by + t, bw - 2 * t, bh - 2 * t, 13, 0x0A0E13u);
+    /* terminal nub */
+    chg_fill_round(c, bx + bw - 2, cy - nub_h / 2, nub_w + 2, nub_h, 6, COL_TEXT_SUB);
+
+    int ix = bx + t + 8, iy = by + t + 8;
+    int iw = bw - 2 * t - 16, ih = bh - 2 * t - 16;
+    int fw = (iw * pct + 50) / 100;
+    if (pct > 0 && fw < 6) fw = 6;
+    if (fw > iw) fw = iw;
+
+    if (charging && pct < 100) {
+        /* animated charging: fill grows from current level toward full and loops */
+        int period = 2600;
+        int ph = (int)(anim_ms % period);
+        int grow = (iw - fw) * ph / period;
+        int aw = fw + grow;
+        uint32_t dim = chg_mix(0x0A0E13u, col, 380, 1000);
+        if (aw > 0) chg_fill_round(c, ix, iy, aw, ih, 8, dim);
+        if (fw > 0) chg_fill_round(c, ix, iy, fw, ih, 8, col);
+        /* moving sheen */
+        int sx = ix + (aw > 20 ? (aw - 14) * ph / period : 0);
+        if (aw > 20) fill_rect(c, sx, iy + 6, 6, ih - 12, chg_mix(col, 0xFFFFFFu, 450, 1000));
+    } else if (fw > 0) {
+        chg_fill_round(c, ix, iy, fw, ih, 8, col);
+    }
+    /* subtle top highlight on the fill */
+    if (fw > 16) fill_rect(c, ix + 8, iy + 6, fw - 16, 5, chg_mix(col, 0xFFFFFFu, 350, 1000));
+
+    if (charging || (ci->full && ci->plugged != 0)) {
+        draw_bolt(c, bx + bw / 2, cy, 120, COL_BOLT, 0x0A0E13u);
+    }
+}
+
+static void chg_button(Canvas *c, Rect b, bool pressed, uint32_t bg, uint32_t bg_pr, uint32_t bd) {
+    chg_fill_round(c, b.x, b.y, b.w, b.h, 12, pressed ? bd : bd);
+    chg_fill_round(c, b.x + 3, b.y + 3, b.w - 6, b.h - 6, 10, pressed ? bg_pr : bg);
+}
+
+static void render_charger(Canvas *c, const ChargerInfo *ci, const ChgLayout *l,
+                           ChgBtn pressed, long long anim_ms,
+                           int unplug_remaining_ms, bool screen_is_dark_unused) {
+    (void)screen_is_dark_unused;
+    fill_rect(c, 0, 0, c->width, c->height, COL_BG);
+
+    /* header */
+    fill_rect(c, 0, 0, c->width, 56, COL_HEADER);
+    fill_rect(c, 0, 56, c->width, 2, COL_BORDER);
+    draw_text(c, 28, 16, "LANIX E7 - CARGA", 3, COL_TEXT);
+    {
+        char m[64];
+        if (g_chg_timeout_s == 0) snprintf(m, sizeof(m), "Pantalla: siempre encendida");
+        else snprintf(m, sizeof(m), "Pantalla: auto-apagado %d s", g_chg_timeout_s);
+        draw_text(c, c->width - 28 - text_width(m, 2), 20, m, 2, COL_TEXT_MUTED);
+    }
+
+    int pct = ci->bat.valid ? ci->bat.pct : -1;
+    draw_big_battery(c, c->width / 2, 196, ci, anim_ms);
+
+    char ptxt[16];
+    if (pct >= 0) snprintf(ptxt, sizeof(ptxt), "%d%%", pct);
+    else          snprintf(ptxt, sizeof(ptxt), "--%%");
+    uint32_t pcol = pct >= 0 ? chg_gradient_color(pct) : COL_TEXT_MUTED;
+    draw_text_centered(c, 0, c->width, 308, ptxt, 7, pcol);
+
+    /* telemetry line */
+    {
+        char line[160];
+        const char *st;
+        if (ci->plugged == 0) st = "Desconectado";
+        else if (ci->full) st = "Carga completa";
+        else if (ci->bat.charging || ci->plugged == 1) st = "Cargando";
+        else st = "Estado desconocido";
+        snprintf(line, sizeof(line), "%s", st);
+        size_t n = strlen(line);
+        if (ci->voltage_mv > 0) {
+            snprintf(line + n, sizeof(line) - n, "  -  %d.%02d V", ci->voltage_mv / 1000, (ci->voltage_mv % 1000) / 10);
+            n = strlen(line);
+        }
+        if (ci->current_ma > 0) {
+            snprintf(line + n, sizeof(line) - n, "  -  %d mA", ci->current_ma);
+            n = strlen(line);
+        }
+        if (ci->temp_dc > -10000) {
+            int t = ci->temp_dc;
+            snprintf(line + n, sizeof(line) - n, "  -  %s%d.%d C", t < 0 ? "-" : "", (t < 0 ? -t : t) / 10, (t < 0 ? -t : t) % 10);
+        }
+        draw_text_centered(c, 0, c->width, 372, line, 2, ci->plugged == 0 ? COL_AMBER_HI : COL_TEXT_SUB);
+    }
+
+    /* brightness row */
+    {
+        Rect dn = l->bright_down, up = l->bright_up;
+        Rect btns[2] = { dn, up };
+        for (int i = 0; i < 2; i++) {
+            Rect b = btns[i];
+            bool pr = pressed == (i == 0 ? CHGB_BRIGHT_DOWN : CHGB_BRIGHT_UP);
+            chg_button(c, b, pr, COL_SLATE_BG, COL_BLUE_PRESS, pr ? COL_BLUE_BD : COL_SLATE_BD);
+            int mx = b.x + b.w / 2, my = b.y + b.h / 2;
+            fill_rect(c, mx - 14, my - 3, 28, 6, COL_TEXT);
+            if (i == 1) fill_rect(c, mx - 3, my - 14, 6, 28, COL_TEXT);
+        }
+        int lx = dn.x + dn.w + 16, lw = up.x - 16 - lx;
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "BRILLO %d%%", chg_brightness_percent(g_chg_brightness));
+        draw_text_centered(c, lx, lw, dn.y + 2, lbl, 2, COL_TEXT);
+        int bar_y = dn.y + 32, bar_h = 12;
+        chg_fill_round(c, lx, bar_y, lw, bar_h, 6, COL_TRACK);
+        int fw = lw * (chg_brightness_clamp(g_chg_brightness) - CHG_BL_MIN) / (CHG_BL_MAX - CHG_BL_MIN);
+        int minw = lw * 0 / 1;
+        (void)minw;
+        if (fw < 12) fw = 12;
+        if (fw > lw) fw = lw;
+        chg_fill_round(c, lx, bar_y, fw, bar_h, 6, COL_BLUE_BD);
+    }
+
+    /* screen mode toggle */
+    {
+        Rect b = l->mode;
+        bool pr = pressed == CHGB_MODE;
+        chg_button(c, b, pr, COL_PURP_BG, COL_PURP_PRESS, COL_PURP_BD);
+        draw_text_centered(c, b.x, b.w, b.y + 14, "MODO DE PANTALLA", 2, 0xD2B8FFu);
+        char m[40];
+        chg_timeout_label(g_chg_timeout_s, m, sizeof(m), true);
+        draw_text_centered(c, b.x, b.w, b.y + 44, m, 2, COL_TEXT);
+    }
+    /* v2.6.2: Apagar pantalla */
+    {
+        Rect b = l->screen_off;
+        bool pr = pressed == CHGB_SCREEN_OFF;
+        chg_button(c, b, pr, COL_SLATE_BG, COL_SLATE_PRESS, COL_SLATE_BD);
+        draw_text_centered(c, b.x, b.w, b.y + 16, "SOLO PANTALLA", 2, COL_TEXT_MUTED);
+        draw_text_centered(c, b.x, b.w, b.y + 40, "Apagar pantalla", 2, COL_TEXT);
+    }
+    /* Encender */
+    {
+        Rect b = l->power_on;
+        bool pr = pressed == CHGB_POWER_ON;
+        chg_button(c, b, pr, COL_GREEN_BG, 0x1E4A30u, COL_GREEN_BD);
+        int tw = text_width("Encender", 3);
+        int ix = b.x + (b.w - tw - 44) / 2;
+        draw_power_icon(c, ix + 15, b.y + b.h / 2 + 1, 14, 3, COL_GREEN_HI);
+        draw_text(c, ix + 44, b.y + (b.h - 24) / 2, "Encender", 3, COL_TEXT);
+    }
+
+    /* footer hint */
+    fill_rect(c, 0, c->height - 32, c->width, 32, COL_HEADER);
+    fill_rect(c, 0, c->height - 32, c->width, 1, COL_BORDER);
+    draw_text_centered(c, 0, c->width, c->height - 22,
+                       "Power corto: apagar/encender pantalla - Manten Power: encender", 2, COL_TEXT_MUTED);
+
+    /* unplug countdown overlay */
+    if (unplug_remaining_ms >= 0) {
+        int pw = 760, ph = 200;
+        int px = (c->width - pw) / 2, py = 150;
+        chg_fill_round(c, px - 3, py - 3, pw + 6, ph + 6, 18, COL_AMBER_BD);
+        chg_fill_round(c, px, py, pw, ph, 16, 0x1A140Au);
+        draw_text_centered(c, px, pw, py + 36, "Cargador desconectado", 4, COL_AMBER_HI);
+        int secs = (unplug_remaining_ms + 999) / 1000;
+        char cd[64];
+        snprintf(cd, sizeof(cd), "Apagando en %d s", secs);
+        draw_text_centered(c, px, pw, py + 92, cd, 4, COL_TEXT);
+        int bx = px + 60, bw = pw - 120, by = py + 156, bh = 18;
+        chg_fill_round(c, bx, by, bw, bh, 9, COL_TRACK);
+        int fw = (int)((long long)bw * unplug_remaining_ms / CHG_UNPLUG_MS);
+        if (fw > bw) fw = bw;
+        if (fw >= 18) chg_fill_round(c, bx, by, fw, bh, 9, COL_AMBER_HI);
+        else if (fw > 0) fill_rect(c, bx, by, fw, bh, COL_AMBER_HI);
+    }
+}
+
+/* ---------------- Charger UI state (pure, testable) ---------------- */
+typedef struct {
+    bool down, was_down;
+    int cur_x, cur_y;
+    ChgBtn pressed;
+    bool screen_off;
+    bool consume_touch;     /* waking touch: ignore until release */
+    long long last_activity;
+    bool bright_dirty;
+    bool mode_dirty;
+    int  bright_delta;
+} ChgUi;
+
+static int chg_ui_touch(ChgUi *u, const ChgLayout *l, bool down, int x, int y, long long now) {
+    u->was_down = u->down;
+    u->down = down;
+    if (down) { u->cur_x = x; u->cur_y = y; }
+
+    /* v2.6.2: while the screen is off, touch is ignored completely (no wake).
+     * Only physical Power (short press) or Vol+/Vol- wake the screen. */
+    if (u->screen_off) {
+        u->pressed = CHGB_NONE;
+        if (!down) u->consume_touch = false;
+        return 0;
+    }
+    if (u->consume_touch) {
+        /* touch that began while dark and is still held after a key wake: ignore until release */
+        if (!down) u->consume_touch = false;
+        u->pressed = CHGB_NONE;
+        return 0;
+    }
+    if (down && !u->was_down) {
+        u->last_activity = now;
+        u->pressed = chg_hit_test(l, x, y);
+        return 0;
+    }
+    if (down) {
+        u->last_activity = now;
+        return 0;
+    }
+    if (!down && u->was_down) {
+        u->last_activity = now;
+        ChgBtn rel = chg_hit_test(l, u->cur_x, u->cur_y);
+        ChgBtn chosen = (rel != CHGB_NONE && rel == u->pressed) ? rel : CHGB_NONE;
+        u->pressed = CHGB_NONE;
+        switch (chosen) {
+        case CHGB_BRIGHT_DOWN: u->bright_delta -= 1; return 0;
+        case CHGB_BRIGHT_UP:   u->bright_delta += 1; return 0;
+        case CHGB_MODE:
+            g_chg_timeout_s = chg_timeout_next(g_chg_timeout_s);
+            u->mode_dirty = true;
+            return 0;
+        case CHGB_SCREEN_OFF:
+            u->screen_off = true;
+            u->pressed = CHGB_NONE;
+            return 0;
+        case CHGB_POWER_ON: return EXIT_CHARGER_BOOT;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+/* Key event. Returns exit code or 0. value: 1 press, 0 release, 2 repeat.
+ * v2.6.2 Power: decided on release. Held >= 1.8 s (checked in live loop) -> boot.
+ * Released before 1.8 s -> short press toggles screen off/on (also for 1.5..1.8 s,
+ * so there is no dead zone). Power press itself never changes the screen. */
+static int chg_ui_key(ChgUi *u, uint16_t code, int32_t value, long long now,
+                      long long *power_down_at) {
+    if (code == KEY_POWER) {
+        if (value == 1) {
+            if (*power_down_at == 0) *power_down_at = now ? now : 1;
+        } else if (value == 0) {
+            if (*power_down_at != 0) {
+                long long held = now - *power_down_at;
+                *power_down_at = 0;
+                if (held < CHG_POWER_HOLD_MS) {
+                    u->screen_off = !u->screen_off;
+                    u->last_activity = now;
+                    if (!u->screen_off && u->down) u->consume_touch = true;
+                }
+            }
+        }
+        return 0;
+    }
+    if (value != 1 && value != 2) return 0;
+    if (u->screen_off) {
+        if (value == 1) {
+            u->screen_off = false;
+            u->last_activity = now;
+            if (u->down) u->consume_touch = true;
+        }
+        return 0;   /* waking press consumed */
+    }
+    u->last_activity = now;
+    if (code == KEY_VOLUMEUP) u->bright_delta += 1;
+    else if (code == KEY_VOLUMEDOWN) u->bright_delta -= 1;
+    return 0;
+}
+
+#ifndef HOST_PREVIEW
+/* Backlight for charger: allow 0 (screen "off") and 12..128. Never touches fb blank. */
+static void chg_backlight_set(int hw) {
+    if (hw < 0) hw = 0;
+    if (hw > CHG_BL_MAX) hw = CHG_BL_MAX;
+    DIR *d = opendir("/sys/class/backlight");
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char bpath[512], mpath[512], vbuf[16];
+        snprintf(bpath, sizeof(bpath), "/sys/class/backlight/%s/brightness", de->d_name);
+        snprintf(mpath, sizeof(mpath), "/sys/class/backlight/%s/max_brightness", de->d_name);
+        int maxb = read_sysfs_int(mpath, 255);
+        int target = hw;
+        if (maxb > 0 && maxb < CHG_BL_MAX) target = hw * maxb / CHG_BL_MAX;
+        snprintf(vbuf, sizeof(vbuf), "%d", target);
+        write_sysfs_str(bpath, vbuf);
+    }
+    closedir(d);
+}
+
+static int run_live_charger(void) {
+    {
+        int saved = chg_brightness_load_saved();
+        g_chg_brightness = (saved >= 0) ? saved : BL_HW_DEFAULT;
+        int m = chg_mode_load_saved();
+        g_chg_timeout_s = (m >= 0) ? chg_timeout_normalize(m) : 20;
+        fprintf(stderr, "[charger] brightness=%d (%s) screen_timeout=%d s (0=always on, %s)\n", g_chg_brightness,
+                saved >= 0 ? "saved config" : "default", g_chg_timeout_s,
+                m >= 0 ? "saved config" : "default");
+    }
+    ensure_display_awake();          /* unblank (0) only */
+    chg_backlight_set(g_chg_brightness);
+
+    Canvas c;
+    if (!drm_open(&c)) {
+        fprintf(stderr, "[charger] drm unavailable, falling back to /dev/fb0\n");
+        if (!fb_open(&c)) {
+            fprintf(stderr, "[charger] display=none exit=%d\n", EXIT_CHARGER_NODISP);
+            return EXIT_CHARGER_NODISP;
+        }
+    }
+    uint8_t *row_tmp = NULL;
+    if (!c.use_drm) {
+        row_tmp = malloc((size_t)c.width * 4);
+        if (!row_tmp) { display_close(&c); return EXIT_CHARGER_NODISP; }
+    }
+
+    TouchDev td;
+    touch_open(&td, true);
+    KeyDevs kd;
+    keys_open(&kd);
+
+    ChgLayout layout = chg_layout(c.width, c.height);
+    ChgUi ui;
+    memset(&ui, 0, sizeof(ui));
+    long long start_t = now_ms();
+    ui.last_activity = start_t;
+    long long last_rescan_t = start_t;
+    long long last_keys_scan_t = start_t;
+    long long power_down_at = 0;
+    ChgCountdown countdown = { 0 };
+    int prev_plugged = -2;
+    long long anim_base = start_t;
+    int exit_code = 0;
+    bool drawn_dark = false;
+
+    ChargerInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.voltage_mv = -1; ci.temp_dc = -10000; ci.plugged = -1;
+
+    while (1) {
+        long long now = now_ms();
+
+        if (td.fd < 0 && (now - last_rescan_t) >= 500) {
+            last_rescan_t = now;
+            touch_open(&td, false);
+        }
+        if (kd.count == 0 && (now - last_keys_scan_t) >= 1000) {
+            last_keys_scan_t = now;
+            keys_open(&kd);
+        }
+
+        /* v2.6.3: re-read fresh power_supply sysfs on EVERY loop tick (each file is
+         * opened/read/closed anew), so a replug is seen within one tick (<=250 ms
+         * while the countdown is visible) instead of up to 1 s later. */
+        read_charger_info(&ci);
+        if (ci.plugged != prev_plugged) {
+            fprintf(stderr, "[charger] plug state %d -> %d (battery status=%s, %d%%)\n",
+                    prev_plugged, ci.plugged, ci.status[0] ? ci.status : "?", ci.bat.valid ? ci.bat.pct : -1);
+            prev_plugged = ci.plugged;
+        }
+
+        /* Unplug detection: 10 continuous seconds unplugged -> power off.
+         * Unknown plug state never starts the countdown.
+         * Any sign of external power cancels the countdown immediately. */
+        bool cd_started = false, cd_cancelled = false, cd_poweroff = false;
+        int unplug_remaining = chg_countdown_step(&countdown, ci.plugged, now,
+                                                  &cd_started, &cd_cancelled, &cd_poweroff);
+        if (cd_started) {
+            if (ui.screen_off) { ui.screen_off = false; }
+            ui.last_activity = now;
+            fprintf(stderr, "[charger] charger unplugged, 10 s poweroff countdown\n");
+        }
+        if (cd_cancelled) {
+            ui.last_activity = now;
+            fprintf(stderr, "[charger] charger reconnected, countdown cancelled\n");
+        }
+        if (cd_poweroff) { exit_code = EXIT_CHARGER_POWEROFF; break; }
+
+        /* Power held >= 1.8 s -> boot */
+        if (power_down_at != 0 && now - power_down_at >= CHG_POWER_HOLD_MS) {
+            exit_code = EXIT_CHARGER_BOOT;
+            fprintf(stderr, "[charger] Power held %d ms -> boot\n", CHG_POWER_HOLD_MS);
+            break;
+        }
+
+        /* Auto screen off after the chosen timeout (0 = siempre encendida: only manual off) */
+        if (g_chg_timeout_s > 0 && !ui.screen_off && unplug_remaining < 0 &&
+            power_down_at == 0 && !ui.down && (now - ui.last_activity) >= (long long)g_chg_timeout_s * 1000) {
+            ui.screen_off = true;
+            fprintf(stderr, "[charger] idle %d s -> screen off (backlight 0, fb black, no blank)\n", g_chg_timeout_s);
+        }
+
+        /* Brightness changes */
+        if (ui.bright_delta != 0) {
+            int nv = chg_brightness_clamp(g_chg_brightness + ui.bright_delta * CHG_BL_STEP);
+            ui.bright_delta = 0;
+            if (nv != g_chg_brightness) {
+                g_chg_brightness = nv;
+                bool ok = chg_brightness_save(g_chg_brightness);
+                fprintf(stderr, "[charger] brightness -> %d (%d%%), saved=%d\n",
+                        g_chg_brightness, chg_brightness_percent(g_chg_brightness), ok ? 1 : 0);
+            }
+            chg_backlight_set(g_chg_brightness);
+        }
+        if (ui.mode_dirty) {
+            ui.mode_dirty = false;
+            bool ok = chg_timeout_save(g_chg_timeout_s);
+            fprintf(stderr, "[charger] screen timeout -> %d s (0=always on), saved=%d\n",
+                    g_chg_timeout_s, ok ? 1 : 0);
+        }
+
+        if (ui.screen_off) {
+            if (!drawn_dark) {
+                chg_backlight_set(0);
+                fill_rect(&c, 0, 0, c.width, c.height, 0x000000u);
+                display_flush(&c, row_tmp);
+                drawn_dark = true;
+            }
+        } else {
+            if (drawn_dark) {
+                chg_backlight_set(g_chg_brightness);
+                drawn_dark = false;
+            }
+            render_charger(&c, &ci, &layout, ui.pressed, now - anim_base, unplug_remaining, false);
+            display_flush(&c, row_tmp);
+        }
+
+        struct pollfd pfds[6];
+        int nfds = 0, touch_idx = -1;
+        if (td.fd >= 0) {
+            touch_idx = nfds;
+            pfds[nfds].fd = td.fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int key_start = nfds;
+        for (int i = 0; i < kd.count && nfds < 6; i++) {
+            pfds[nfds].fd = kd.fds[i]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        /* Low-power waits: dark -> long blocking poll (events wake instantly);
+         * awake always-on -> ~500 ms animation step; charging animation -> 200 ms. */
+        int wait_ms;
+        if (ui.screen_off) wait_ms = 1000;
+        else if (ci.bat.charging && !ci.full) wait_ms = 200;
+        else wait_ms = 500;
+        if (unplug_remaining >= 0 && wait_ms > 250) wait_ms = 250;
+        if (power_down_at != 0 && wait_ms > 100) wait_ms = 100;
+
+        int pr = poll(nfds ? pfds : NULL, (nfds_t)nfds, wait_ms);
+        if (pr > 0) {
+            if (touch_idx >= 0 && (pfds[touch_idx].revents & (POLLIN | POLLERR | POLLHUP))) {
+                struct input_event ev;
+                ssize_t rd;
+                while ((rd = read(td.fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
+                    TouchFrame fr;
+                    if (touch_decoder_feed(&td.dec, ev.type, ev.code, ev.value, c.width, c.height, &fr)) {
+                        int rc = chg_ui_touch(&ui, &layout, fr.down, fr.x, fr.y, now_ms());
+                        if (rc != 0) { exit_code = rc; break; }
+                    }
+                }
+                if (rd < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    touch_close(&td);
+                }
+                if (touch_idx >= 0 && (pfds[touch_idx].revents & (POLLERR | POLLHUP))) touch_close(&td);
+                if (exit_code != 0) break;
+            }
+            for (int i = key_start; i < nfds; i++) {
+                if (pfds[i].revents & POLLIN) {
+                    struct input_event ev;
+                    while (read(pfds[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                        if (ev.type == EV_KEY) {
+                            chg_ui_key(&ui, ev.code, ev.value, now_ms(), &power_down_at);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Leave the panel lit at the chosen brightness for whatever comes next */
+    chg_backlight_set(g_chg_brightness);
+    keys_close(&kd);
+    touch_close(&td);
+    free(row_tmp);
+    display_close(&c);
+    fprintf(stderr, "[charger] exit=%d bat=%d%%\n", exit_code, ci.bat.valid ? ci.bat.pct : -1);
+    return exit_code;
+}
+#endif /* !HOST_PREVIEW */
+
+
 #ifdef HOST_PREVIEW
 /* ---------------- Pure-C PNG writer (uncompressed DEFLATE, zero deps) ---------------- */
 static uint32_t crc32_calc(const uint8_t *buf, size_t len) {
@@ -2641,6 +3595,229 @@ static int run_unit_tests(void) {
         EXPECT(ui_step_touch(&sb, &lb, false, mx, my, 900) == 0 && g_bright_delta_req == 0, "brightness control not active in power submenu");
     }
 
+
+    /* 12. v2.6 charger: brightness range 12..128, percent, persistence, mode persistence */
+    EXPECT(chg_brightness_clamp(0) == 12 && chg_brightness_clamp(300) == 128, "charger brightness clamp 12..128");
+    EXPECT(chg_brightness_percent(128) == 100 && chg_brightness_percent(12) == 9, "charger brightness percent");
+    EXPECT(chg_brightness_percent(77) == 60, "charger hw 77 -> 60%");
+    EXPECT(chg_brightness_parse("brightness=12\n") == 12, "charger parse keeps 12");
+    EXPECT(chg_mode_parse("screen=always\n") == 0 && chg_mode_parse("screen=auto\n") == 20, "legacy mode parse: always->0, auto->20");
+    EXPECT(chg_mode_parse("timeout=5\n") == 5 && chg_mode_parse("timeout=10\n") == 10 && chg_mode_parse("timeout=15\n") == 15 &&
+           chg_mode_parse("timeout=20\n") == 20 && chg_mode_parse("timeout=0\n") == 0, "v2.6.2 timeout parse 5/10/15/20/0");
+    EXPECT(chg_mode_parse("timeout=7\n") == -1 && chg_mode_parse("timeout=-5") == -1, "invalid timeout rejected");
+    EXPECT(chg_mode_parse("junk") == -1, "mode parse invalid");
+    {
+        EXPECT(system("rm -rf /tmp/hb26_ch && mkdir -p /tmp/hb26_ch/data/linux /tmp/hb26_ch/sd/linux") == 0, "mk charger test dirs");
+        setenv("LANIX_BRIGHTNESS_PRIMARY", "/tmp/hb26_ch/data/linux/boot_brightness.conf", 1);
+        setenv("LANIX_BRIGHTNESS_FALLBACK", "/tmp/hb26_ch/sd/linux/boot_brightness.conf", 1);
+        EXPECT(chg_brightness_load_saved() == -1 && chg_mode_load_saved() == -1, "charger: nothing saved -> defaults");
+        EXPECT(chg_brightness_save(12) && chg_brightness_load_saved() == 12, "charger saves/loads brightness 12");
+        EXPECT(access("/tmp/hb26_ch/data/linux/boot_brightness.conf.tmp", F_OK) != 0, "charger brightness atomic: no .tmp left");
+        EXPECT(chg_timeout_save(0) && chg_mode_load_saved() == 0, "save/load timeout 0 (always on)");
+        EXPECT(access("/tmp/hb26_ch/data/linux/boot_charger_screen.conf", F_OK) == 0, "timeout stored alongside boot_brightness.conf");
+        EXPECT(access("/tmp/hb26_ch/data/linux/boot_charger_screen.conf.tmp", F_OK) != 0, "timeout save atomic: no .tmp left");
+        EXPECT(chg_timeout_save(15) && chg_mode_load_saved() == 15, "save/load timeout 15");
+        EXPECT(system("printf 'screen=auto\n' > /tmp/hb26_ch/data/linux/boot_charger_screen.conf") == 0 && chg_mode_load_saved() == 20, "legacy file screen=auto loads as 20");
+        EXPECT(system("printf 'screen=always\n' > /tmp/hb26_ch/data/linux/boot_charger_screen.conf") == 0 && chg_mode_load_saved() == 0, "legacy file screen=always loads as 0");
+        EXPECT(chg_brightness_load_saved() == 12, "mode save does not clobber brightness");
+        unsetenv("LANIX_BRIGHTNESS_PRIMARY");
+        unsetenv("LANIX_BRIGHTNESS_FALLBACK");
+    }
+    /* 13. v2.6 charger telemetry parsing from a fake power_supply tree */
+    {
+        EXPECT(system("rm -rf /tmp/hb26_ps && mkdir -p /tmp/hb26_ps/battery /tmp/hb26_ps/usb && "
+                      "printf 'Battery\n' > /tmp/hb26_ps/battery/type && printf '72\n' > /tmp/hb26_ps/battery/capacity && "
+                      "printf 'Charging\n' > /tmp/hb26_ps/battery/status && printf '3980000\n' > /tmp/hb26_ps/battery/voltage_now && "
+                      "printf '850000\n' > /tmp/hb26_ps/battery/current_now && printf '285\n' > /tmp/hb26_ps/battery/temp && "
+                      "printf 'USB\n' > /tmp/hb26_ps/usb/type && printf '1\n' > /tmp/hb26_ps/usb/online") == 0, "mk fake power_supply");
+        ChargerInfo ci;
+        read_charger_info_from("/tmp/hb26_ps", &ci);
+        EXPECT(ci.bat.valid && ci.bat.pct == 72 && ci.bat.charging, "telemetry 72% charging");
+        EXPECT(ci.voltage_mv == 3980, "telemetry voltage 3980 mV");
+        EXPECT(ci.current_ma == 850, "telemetry current 850 mA");
+        EXPECT(ci.temp_dc == 285, "telemetry temp 28.5 C");
+        EXPECT(ci.plugged == 1 && !ci.full, "telemetry plugged");
+        EXPECT(system("printf '0\n' > /tmp/hb26_ps/usb/online && printf 'Discharging\n' > /tmp/hb26_ps/battery/status") == 0, "simulate unplug");
+        read_charger_info_from("/tmp/hb26_ps", &ci);
+        EXPECT(ci.plugged == 0 && !ci.bat.charging, "telemetry unplugged detected");
+        EXPECT(system("printf '1\n' > /tmp/hb26_ps/usb/online && printf 'Full\n' > /tmp/hb26_ps/battery/status && printf '100\n' > /tmp/hb26_ps/battery/capacity") == 0, "simulate full");
+        read_charger_info_from("/tmp/hb26_ps", &ci);
+        EXPECT(ci.plugged == 1 && ci.full, "telemetry full detected");
+    }
+    /* 14. v2.6.2 charger UI: touch ignored while dark, Power short/long press, Apagar pantalla, timeout cycle */
+    {
+        ChgLayout l = chg_layout(1024, 600);
+        ChgUi u; memset(&u, 0, sizeof(u));
+        long long pd = 0;
+        g_chg_timeout_s = 20;
+        int px = l.power_on.x + l.power_on.w / 2, py = l.power_on.y + l.power_on.h / 2;
+        u.screen_off = true;
+        EXPECT(chg_ui_touch(&u, &l, true, px, py, 1000) == 0 && u.screen_off, "dark: touch down does NOT wake screen");
+        EXPECT(chg_ui_touch(&u, &l, false, px, py, 1100) == 0 && u.screen_off, "dark: touch release does NOT wake and does not press Encender");
+        chg_ui_touch(&u, &l, true, 500, 200, 1120);
+        chg_ui_touch(&u, &l, false, 500, 200, 1150);
+        EXPECT(u.screen_off, "dark: repeated touches keep screen off");
+        /* Power short press while dark -> wake (on release) */
+        chg_ui_key(&u, KEY_POWER, 1, 3000, &pd);
+        EXPECT(u.screen_off && pd == 3000, "dark: Power press alone does not change screen yet, hold timer starts");
+        chg_ui_key(&u, KEY_POWER, 0, 3300, &pd);
+        EXPECT(!u.screen_off && pd == 0, "dark: Power short press (300 ms) wakes screen on release");
+        /* Power short press while on -> screen off */
+        chg_ui_key(&u, KEY_POWER, 1, 4000, &pd);
+        EXPECT(!u.screen_off, "on: Power press alone does not turn off yet");
+        chg_ui_key(&u, KEY_POWER, 0, 4400, &pd);
+        EXPECT(u.screen_off && pd == 0, "on: Power short press (400 ms) turns screen off");
+        /* long press detection mirrors live loop: held >= 1800 ms -> boot */
+        chg_ui_key(&u, KEY_POWER, 1, 5000, &pd);
+        EXPECT(pd != 0 && (5000 + 1800) - pd >= CHG_POWER_HOLD_MS, "Power held 1.8 s -> long press (exit 10 in live loop)");
+        EXPECT((5000 + 1700) - pd < CHG_POWER_HOLD_MS, "Power held 1.7 s is not yet long press");
+        chg_ui_key(&u, KEY_POWER, 2, 6800, &pd);
+        EXPECT(pd == 5000, "Power repeat keeps hold timer");
+        chg_ui_key(&u, KEY_POWER, 0, 6600, &pd);
+        EXPECT(pd == 0 && !u.screen_off, "release at 1.6 s (< 1.8 s) toggles screen on, no dead zone");
+        /* touch that began while dark and held across a key wake is consumed */
+        u.screen_off = true;
+        chg_ui_touch(&u, &l, true, px, py, 7000);
+        chg_ui_key(&u, KEY_VOLUMEUP, 1, 7050, &pd);
+        EXPECT(!u.screen_off && u.consume_touch, "dark: Vol+ wakes screen");
+        chg_ui_touch(&u, &l, true, px, py, 7100);
+        EXPECT(chg_ui_touch(&u, &l, false, px, py, 7200) == 0 && !u.consume_touch, "touch held across Vol wake does not press Encender");
+        chg_ui_touch(&u, &l, true, px, py, 7300);
+        EXPECT(chg_ui_touch(&u, &l, false, px, py, 7400) == EXIT_CHARGER_BOOT, "awake: Encender tap -> exit 10");
+        /* Apagar pantalla button */
+        int sx = l.screen_off.x + l.screen_off.w / 2, sy = l.screen_off.y + l.screen_off.h / 2;
+        chg_ui_touch(&u, &l, true, sx, sy, 7500);
+        EXPECT(u.pressed == CHGB_SCREEN_OFF, "Apagar pantalla press highlights button");
+        chg_ui_touch(&u, &l, false, sx, sy, 7600);
+        EXPECT(u.screen_off, "Apagar pantalla tap turns screen off");
+        u.screen_off = false;
+        /* timeout cycle via mode button */
+        int mx = l.mode.x + 20, my = l.mode.y + 20;
+        int expect_seq[6] = { 0, 10, 15, 20, 0, 5 };
+        int from[6] = { 20, 5, 10, 15, 20, 0 };
+        for (int i = 0; i < 6; i++) {
+            g_chg_timeout_s = from[i];
+            u.mode_dirty = false;
+            chg_ui_touch(&u, &l, true, mx, my, 8000 + i * 100);
+            chg_ui_touch(&u, &l, false, mx, my, 8050 + i * 100);
+            EXPECT(g_chg_timeout_s == expect_seq[i] && u.mode_dirty, "Modo de pantalla cycles 5->10->15->20->siempre->5");
+        }
+        u.bright_delta = 0;
+        int ux = l.bright_up.x + 10, uy = l.bright_up.y + 10;
+        chg_ui_touch(&u, &l, true, ux, uy, 9000);
+        chg_ui_touch(&u, &l, false, ux, uy, 9100);
+        EXPECT(u.bright_delta == 1, "brightness + tap");
+        u.screen_off = true;
+        u.bright_delta = 0;
+        chg_ui_key(&u, KEY_VOLUMEDOWN, 1, 9200, &pd);
+        EXPECT(!u.screen_off && u.bright_delta == 0, "dark: Vol- wakes without changing brightness");
+        chg_ui_key(&u, KEY_VOLUMEDOWN, 1, 9300, &pd);
+        EXPECT(u.bright_delta == -1, "awake: Vol- lowers brightness");
+        /* gslX680 mapping sanity: raw 0..800 x 0..480 -> 1024x600 */
+        EXPECT(map_axis(800, 0, 800, 1024) == 1023 && map_axis(480, 0, 480, 600) == 599, "gslX680 raw range maps to full screen");
+        EXPECT(l.mode.x == 32 && l.mode.x + l.mode.w + 24 == l.screen_off.x &&
+               l.screen_off.x + l.screen_off.w + 24 == l.power_on.x && l.power_on.x + l.power_on.w == 992,
+               "three bottom buttons: 304 px, 24 px gaps, 32 px margins");
+        EXPECT(text_width("Siempre encendida", 2) < l.mode.w - 16 && text_width("Apagar pantalla", 2) < l.screen_off.w - 16 &&
+               text_width("Encender", 3) + 44 < l.power_on.w - 16, "button labels fit without clipping");
+        EXPECT(l.power_on.x > l.mode.x + l.mode.w && l.bright_down.x + l.bright_down.w < l.bright_up.x, "charger layout ordering");
+    }
+
+    /* 15. v2.6.3 unplug/replug countdown: mock RK816 power_supply tree (battery + ac + usb) */
+    {
+        const char *ps = "/tmp/hb263_ps";
+        EXPECT(system("rm -rf /tmp/hb263_ps && mkdir -p /tmp/hb263_ps/battery /tmp/hb263_ps/ac /tmp/hb263_ps/usb && "
+                      "printf 'Battery\n' > /tmp/hb263_ps/battery/type && printf '64\n' > /tmp/hb263_ps/battery/capacity && "
+                      "printf 'Mains\n' > /tmp/hb263_ps/ac/type && printf 'USB\n' > /tmp/hb263_ps/usb/type") == 0,
+               "mk mock rk816 power_supply (battery/ac/usb)");
+        #define HB263_SET(ac, usb, st) do { char cmd_[512]; \
+            snprintf(cmd_, sizeof(cmd_), "printf '%s\n' > %s/ac/online && printf '%s\n' > %s/usb/online && printf '%s\n' > %s/battery/status", \
+                     ac, ps, usb, ps, st, ps); EXPECT(system(cmd_) == 0, "mock sysfs update"); } while (0)
+        ChargerInfo ci;
+        ChgCountdown cd = { 0 };
+        bool started, cancelled, off, any_off = false;
+        int rem;
+
+        /* t=0: plugged to PC (usb online) */
+        HB263_SET("0", "1", "Charging");
+        read_charger_info_from(ps, &ci);
+        rem = chg_countdown_step(&cd, ci.plugged, 1, &started, &cancelled, &off);
+        EXPECT(ci.plugged == 1 && rem == -1, "t=0 plugged: no countdown");
+
+        /* t=1000: unplug -> countdown starts at 10 s */
+        HB263_SET("0", "0", "Discharging");
+        read_charger_info_from(ps, &ci);
+        rem = chg_countdown_step(&cd, ci.plugged, 1000, &started, &cancelled, &off);
+        EXPECT(ci.plugged == 0 && started && rem == 10000, "t=1000 unplug: countdown starts (10 s)");
+
+        /* countdown ticks down while unplugged */
+        for (long long t = 1250; t <= 5000; t += 250) {
+            read_charger_info_from(ps, &ci);
+            rem = chg_countdown_step(&cd, ci.plugged, t, &started, &cancelled, &off);
+            any_off |= off;
+        }
+        EXPECT(!any_off && rem == 6000 && cd.unplug_since != 0, "t=5000 still unplugged: countdown at 6 s");
+
+        /* t=5250: REPLUG, but RK816 ac/usb online bits stay 0 while battery reports Charging */
+        HB263_SET("0", "0", "Charging");
+        read_charger_info_from(ps, &ci);
+        rem = chg_countdown_step(&cd, ci.plugged, 5250, &started, &cancelled, &off);
+        EXPECT(ci.plugged == 1, "replug detected via battery status=Charging even if ac/usb online=0");
+        EXPECT(cancelled && rem == -1 && cd.unplug_since == 0, "replug: countdown cancelled immediately, state cleared");
+
+        /* keep running well past the original 10 s deadline: must never power off */
+        for (long long t = 5500; t <= 30000; t += 250) {
+            read_charger_info_from(ps, &ci);
+            rem = chg_countdown_step(&cd, ci.plugged, t, &started, &cancelled, &off);
+            any_off |= off;
+            if (rem != -1) any_off = true;
+        }
+        EXPECT(!any_off, "after replug: no countdown, never powers off (simulated up to 30 s)");
+
+        /* second cycle: unplug again, replug reported by ac online=1 with status Full */
+        HB263_SET("0", "0", "Discharging");
+        read_charger_info_from(ps, &ci);
+        rem = chg_countdown_step(&cd, ci.plugged, 31000, &started, &cancelled, &off);
+        EXPECT(started && rem == 10000, "2nd unplug: countdown restarts from 10 s");
+        read_charger_info_from(ps, &ci);
+        rem = chg_countdown_step(&cd, ci.plugged, 38000, &started, &cancelled, &off);
+        EXPECT(rem == 3000, "2nd unplug: 3 s left at +7 s");
+        HB263_SET("1", "0", "Full");
+        read_charger_info_from(ps, &ci);
+        rem = chg_countdown_step(&cd, ci.plugged, 38500, &started, &cancelled, &off);
+        EXPECT(ci.plugged == 1 && cancelled && rem == -1, "2nd replug (ac online=1, Full): cancelled");
+
+        /* third cycle: replug where online stays 0 and battery says Full */
+        HB263_SET("0", "0", "Discharging");
+        read_charger_info_from(ps, &ci);
+        chg_countdown_step(&cd, ci.plugged, 40000, &started, &cancelled, &off);
+        HB263_SET("0", "0", "Full");
+        read_charger_info_from(ps, &ci);
+        rem = chg_countdown_step(&cd, ci.plugged, 45000, &started, &cancelled, &off);
+        EXPECT(ci.plugged == 1 && cancelled && rem == -1, "replug with battery Full (online bits 0): cancelled");
+
+        /* control: unplug and never replug -> power off at 10 s */
+        HB263_SET("0", "0", "Discharging");
+        read_charger_info_from(ps, &ci);
+        chg_countdown_step(&cd, ci.plugged, 50000, &started, &cancelled, &off);
+        bool off_early = false, off_at_10 = false;
+        for (long long t = 50250; t < 60000; t += 250) {
+            read_charger_info_from(ps, &ci);
+            rem = chg_countdown_step(&cd, ci.plugged, t, &started, &cancelled, &off);
+            if (off) off_early = true;
+        }
+        read_charger_info_from(ps, &ci);
+        rem = chg_countdown_step(&cd, ci.plugged, 60000, &started, &cancelled, &off);
+        off_at_10 = off;
+        EXPECT(!off_early && off_at_10, "unplug without replug: power off exactly at 10 s");
+
+        /* unknown plug state never starts a countdown */
+        ChgCountdown cd2 = { 0 };
+        rem = chg_countdown_step(&cd2, -1, 1000, &started, &cancelled, &off);
+        EXPECT(rem == -1 && !started && cd2.unplug_since == 0, "unknown plug state never starts countdown");
+        #undef HB263_SET
+    }
+
     if (g_fails == 0) {
         printf("ALL UNIT TESTS PASSED (100%%)\n");
         return 0;
@@ -2649,6 +3826,7 @@ static int run_unit_tests(void) {
     return 1;
 }
 #endif /* HOST_PREVIEW */
+
 
 /* ---------------- CLI parsing & main ---------------- */
 int main(int argc, char **argv) {
@@ -2665,6 +3843,10 @@ int main(int argc, char **argv) {
     MenuConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.timeout_sec = -1;
+    bool charger_mode = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--charger") == 0) charger_mode = true;
+    }
 
 #ifdef HOST_PREVIEW
     const char *render_png_path = NULL;
@@ -2673,6 +3855,11 @@ int main(int argc, char **argv) {
     bool do_tests = false;
     bool preview_charging = false;
     int preview_bright = -1;
+    int preview_chg_mv = -1;
+    int preview_chg_ma = 0;
+    int preview_chg_temp = -10000;
+    bool preview_chg_always = false;
+    bool preview_chg_unplug = false;
 #endif
 
     for (int i = 1; i < argc; i++) {
@@ -2700,6 +3887,16 @@ int main(int argc, char **argv) {
             preview_charging = true;
         } else if (strcmp(argv[i], "--brightness") == 0 && i + 1 < argc) {
             preview_bright = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--voltage-mv") == 0 && i + 1 < argc) {
+            preview_chg_mv = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--current-ma") == 0 && i + 1 < argc) {
+            preview_chg_ma = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--temp-dc") == 0 && i + 1 < argc) {
+            preview_chg_temp = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--always-on") == 0) {
+            preview_chg_always = true;
+        } else if (strcmp(argv[i], "--unplug") == 0) {
+            preview_chg_unplug = true;
         }
 #endif
     }
@@ -2710,6 +3907,33 @@ int main(int argc, char **argv) {
 
 #ifdef HOST_PREVIEW
     if (do_tests) return run_unit_tests();
+    if (charger_mode && render_png_path) {
+        Canvas c;
+        memset(&c, 0, sizeof(c));
+        c.width = 1024; c.height = 600;
+        c.rgb_buf = calloc((size_t)c.width * (size_t)c.height, sizeof(uint32_t));
+        if (!c.rgb_buf) return 1;
+        ChargerInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.bat.valid = true;
+        ci.bat.pct = preview_bat_pct;
+        ci.bat.charging = preview_charging;
+        ci.plugged = preview_charging ? 1 : 0;
+        ci.full = preview_bat_pct >= 100;
+        snprintf(ci.status, sizeof(ci.status), "%s", preview_charging ? "Charging" : "Discharging");
+        ci.voltage_mv = preview_chg_mv;
+        ci.current_ma = preview_chg_ma;
+        ci.temp_dc = preview_chg_temp;
+        if (preview_bright >= 0) g_chg_brightness = chg_brightness_clamp(preview_bright);
+        if (preview_chg_always) g_chg_timeout_s = 0;
+        ChgLayout l = chg_layout(c.width, c.height);
+        render_charger(&c, &ci, &l, CHGB_NONE, 700, preview_chg_unplug ? 7000 : -1, false);
+        bool ok = save_png(render_png_path, &c);
+        free(c.rgb_buf);
+        if (!ok) { fprintf(stderr, "Failed to save PNG: %s\n", render_png_path); return 1; }
+        printf("Rendered %s (1024x600)\n", render_png_path);
+        return 0;
+    }
     if (render_png_path) {
         Canvas c;
         memset(&c, 0, sizeof(c));
@@ -2738,6 +3962,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Host preview build: pass --run-tests or --render-png <file>\n");
     return 1;
 #else
+    if (charger_mode) return run_live_charger();
     return run_live_menu(&cfg);
 #endif
 }

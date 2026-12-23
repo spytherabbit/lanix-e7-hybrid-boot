@@ -1,5 +1,5 @@
 #!/sbin/busybox_hybrid sh
-# Lanix Ilium Pad E7 (RK3126C) - hybrid boot v2.5_test:
+# Lanix Ilium Pad E7 (RK3126C) - hybrid boot v2.6.3 (v2.6.2 + fix: replug cancels the 10 s unplug poweroff countdown on the charger screen)
 # Native touch GRUB-style menu (/bin/bootmenu) + Ventoy-style Linux .img search:
 #   Priority 1: Internal storage (/dev/block/rknand_userdata, f2fs -> /sdcard/linux/)
 #   Priority 2: FAT32 microSD (/linux/*.img) or legacy DEBIAN_ROOT ext4 partition
@@ -191,16 +191,13 @@ restore_performance_newroot() {
     SYSP=
 }
 
-# charger mode: behave exactly like stock, no delay, no menu (but extreme powersave)
+# v2.6: charger mode -> custom charger screen (/bin/bootmenu --charger), run later
+# once /dev, fb, touch and the config storage are set up exactly like the bootmenu.
+# (v2.5 handed off straight to the stock Android /sbin/charger here.)
+CHARGER_MODE=0
 case " $CMDLINE " in
     *"androidboot.mode=charger"*|*"androidboot.mode=charge"*|*"bootmode=charger"*)
-        $BB mount -t sysfs sysfs /sys 2>/dev/null
-        apply_powersave charger
-        $BB umount /sys 2>/dev/null
-        $BB umount /tmp 2>/dev/null
-        $BB umount /proc 2>/dev/null
-        $BB rmdir /run /tmp 2>/dev/null
-        hand_off_android
+        CHARGER_MODE=1
         ;;
 esac
 
@@ -242,7 +239,7 @@ while [ $_tw -lt 15 ]; do
     _tw=$((_tw+1))
 done
 
-log "hybrid boot v2.5_test start (touch wait=${_tw}x100ms gsl=${_got_gsl})"
+log "hybrid boot v2.6.2_test start (touch wait=${_tw}x100ms gsl=${_got_gsl})"
 log "cmdline: $CMDLINE"
 
 # ---------------- logging & cleanup helpers ----------------
@@ -338,7 +335,11 @@ save_logs() {
 
 boot_android() {
     _reason="$1"
-    restore_performance
+    if [ "${KEEP_POWERSAVE:-0}" = 1 ]; then
+        apply_powersave charger
+    else
+        restore_performance
+    fi
     log "FALLING BACK TO ANDROID: $_reason"
     save_logs
     # If switch_root failed after mounts were moved into /newroot, move them back
@@ -693,9 +694,7 @@ if [ -z "$LINUX_SRC" ] && [ -n "$_seen" ]; then
     fi
 fi
 
-# ========================================================================
-#  TOUCH GRUB-STYLE BOOT MENU (/bin/bootmenu)
-# ========================================================================
+# Runs /bin/bootmenu and copies its stderr (DRM/touch/battery logs) into lanix_boot.log
 run_bootmenu() {
     _bmlog=/tmp/bootmenu.log
     : > "$_bmlog" 2>/dev/null
@@ -710,6 +709,72 @@ run_bootmenu() {
     return $_bmrc
 }
 
+# ========================================================================
+#  v2.6: CUSTOM OFFLINE CHARGER SCREEN (androidboot.mode=charger)
+#  Extreme powersave stays active (same apply_powersave charger as v2.5;
+#  rk816 hardware charging untouched). Config storage (/mnt_data, /mnt_sd)
+#  is already mounted by the discovery above, so brightness / screen-mode
+#  settings persist to the same linux/ folder as boot_brightness.conf.
+#  Exit 10 (Encender / Power held ~2 s): unmount everything and reboot with
+#    normal reason -> the next boot has no charger flag in cmdline and lands
+#    in the normal hybrid bootmenu (continuing in-process is unsafe because
+#    the kernel/Android init still see androidboot.mode=charger).
+#  Exit 11 (charger unplugged 10 s): clean power off.
+#  Anything else (12 = no display, crash): fall back to stock /sbin/charger.
+# ========================================================================
+charger_fallback_stock() {
+    log "charger: falling back to stock Android charger ($1)"
+    # Keep extreme powersave for the stock charger: do NOT restore_performance here,
+    # and tell boot_android to skip its restore_performance as well.
+    KEEP_POWERSAVE=1
+    apply_powersave charger
+    boot_android "charger fallback to stock: $1"
+}
+
+if [ "$CHARGER_MODE" = 1 ]; then
+    log "offline charger mode detected (cmdline androidboot.mode=charger)"
+    apply_powersave charger
+    # v2.6.2: ground truth of live power_supply sysfs nodes (read-only listing) for charge-limit research
+    _ps=""
+    for _d in /sys/class/power_supply/*; do
+        [ -d "$_d" ] || continue
+        _ps="$_ps ${_d##*/}"
+        _lst=""
+        for _f in "$_d"/*; do
+            [ -f "$_f" ] || [ -L "$_f" ] || continue
+            _n=${_f##*/}
+            case "$_n" in uevent|device|subsystem|power) continue ;; esac
+            if [ -w "$_f" ]; then _lst="$_lst $_n(rw)"; else _lst="$_lst $_n"; fi
+            case "$_n" in status|online|capacity) _lst="$_lst $_n=$($BB cat "$_f" 2>/dev/null | $BB tr -d '\n')" ;; esac
+        done
+        log "power_supply ${_d##*/} [type=$($BB cat "$_d/type" 2>/dev/null | $BB tr -d '\n')]:${_lst:- empty}"
+    done
+    [ -n "$_ps" ] || log "power_supply: no supplies found"
+    CHG_RC=12
+    if [ -x /bin/bootmenu ]; then
+        run_bootmenu --charger
+        CHG_RC=$?
+    fi
+    log "custom charger exit code: $CHG_RC"
+    case "$CHG_RC" in
+        10)
+            log "charger: user requested power on -> clean normal reboot into hybrid bootmenu"
+            restore_performance
+            reboot_clean normal
+            ;;
+        11)
+            log "charger: charger unplugged for 10 s -> power off"
+            poweroff_clean
+            ;;
+        *)
+            charger_fallback_stock "rc=$CHG_RC"
+            ;;
+    esac
+fi
+
+# ========================================================================
+#  TOUCH GRUB-STYLE BOOT MENU (/bin/bootmenu)
+# ========================================================================
 apply_powersave menu
 
 MENU_RC=10

@@ -1,4 +1,4 @@
-# Arranque híbrido Linux/Android para Lanix Ilium Pad E7 (v2.5)
+# Arranque híbrido Linux/Android para Lanix Ilium Pad E7 (v2.6)
 
 > ⚠️ **Requisito previo y descargo de responsabilidad**
 >
@@ -10,7 +10,7 @@ Imagen de arranque **híbrida con menú táctil estilo GRUB** para la **Lanix Il
 Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito en C puro sobre **DRM/KMS `/dev/dri/card0`**, con respaldo `/dev/fb0`) con una cuenta regresiva de **5 segundos** para elegir entre **Linux** o **Android**, sin reflashear.
 
 - **Licencia:** MIT (`LICENSE`)
-- **Versión estable actual:** [v2.5](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.5) (anteriores: [v2.1](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.1) *(pre-release: menú DRM, sin táctil)* y [v1.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0))
+- **Versión estable actual:** [v2.6](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.6) (anteriores: [v2.5](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.5), [v2.1](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.1) *(pre-release: menú DRM, sin táctil)* y [v1.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0))
 
 ## Capturas del menú táctil (1024×600)
 
@@ -21,6 +21,25 @@ Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito
 | Linux detectado (v2.1) | Sin imagen Linux (v2.1) | Aviso al tocar Linux sin SO |
 |---|---|---|
 | ![Menú con Linux detectado](screenshots/01_menu_linux_found.png) | ![Menú sin Linux](screenshots/02_menu_no_linux.png) | ![Error sin sistema operativo](screenshots/03_error_no_os_poweroff.png) |
+
+## Novedades en v2.6
+
+v2.6 junta los cambios de las versiones de prueba locales v2.6, v2.6.1 y v2.6.2 (ya probadas en la tablet) y agrega la corrección v2.6.3 de la cuenta regresiva al reconectar el cargador. **No incluye** el botón experimental de corte de carga de v2.7-exp.
+
+![Pantalla de carga personalizada v2.6](screenshots/v26_charger_preview.png)
+
+- **Pantalla de carga personalizada (modo cargador apagado):** cuando la tablet está apagada y se conecta el cargador (`androidboot.mode=charger`), en lugar de la animación de fábrica se muestra una pantalla propia (`/bin/bootmenu --charger`) con:
+  - **Porcentaje grande** de batería con degradado RGB (verde → naranja → rojo), estado (*Cargando*, *Carga completa*, *Desconectado*), voltaje, corriente y temperatura cuando el PMIC los reporta, y animación de carga.
+  - Botón **Encender**: reinicia limpio y arranca el menú híbrido normal (Linux/Android). También se enciende **manteniendo Power ~1.8 s**.
+  - Control de **brillo** `[-]` `[+]` (máximo real del panel 128) que se guarda y se recuerda.
+  - Botón **Apagar pantalla** y selector de **tiempo de apagado de pantalla**: 5 s, 10 s, 15 s, 20 s o *Siempre encendida* (también se guarda).
+  - **Power corto** apaga o enciende la pantalla; con la pantalla apagada el táctil se ignora (solo despierta Power corto o Vol+/Vol−).
+  - La pantalla "apagada" solo baja el brillo a 0 y pinta negro: **nunca** usa `blank=1`/`FBIOBLANK`, para que el táctil `gslX680` no se suspenda.
+  - Si se **desconecta el cargador**, aparece *Cargador desconectado — Apagando en N s* y a los **10 s** la tablet se apaga limpiamente.
+  - Si la pantalla no se pudiera abrir, se usa el cargador original de Android (`/sbin/charger`).
+  - Se mantiene el ahorro de energía extremo; la carga la sigue haciendo el PMIC RK816 por hardware.
+- **Corrección (v2.6.3): reconectar el cargador cancela la cuenta regresiva.** En v2.6–v2.6.2, si desconectabas y volvías a conectar el cargador, la cuenta regresiva de 10 s seguía hasta apagar la tablet. La causa: para saber si había cargador, el programa tomaba como definitivos los bits `online` de `/sys/class/power_supply/ac` y `usb`, e ignoraba el estado de la batería cuando esas entradas existían. Si esos bits se quedaban en 0 tras reconectar, seguía creyendo que estaba desconectado. Ahora se considera **conectado si cualquiera** de estas señales lo indica: `ac/online=1`, `usb/online=1`, estado del cargador *Charging*, o `battery/status` = *Charging* / *Full*. Además, el estado de carga se relee **en cada vuelta del bucle** (cada archivo se abre y se lee de nuevo, así que nunca se usa un valor viejo; durante la cuenta regresiva se revisa cada ≤250 ms). En cuanto vuelve la corriente, la cuenta regresiva se cancela al instante, se reinicia el temporizador y vuelve la pantalla de carga normal. Si se desconecta y no se reconecta, se sigue apagando a los 10 s.
+  - Verificación: prueba de simulación en PC (`make -C bootmenu test`) con un `power_supply` simulado del RK816 (`battery` + `ac` + `usb`) en `/tmp`: conectar → desconectar → la cuenta baja → reconectar (con `ac/usb online=0` pero batería *Charging*) → la cuenta se cancela y no se apaga; también reconexión por `ac/online=1` y por *Full*; y el caso sin reconexión, que se apaga exactamente a los 10 s. **Falta confirmarlo en la tablet.**
 
 ## Novedades en v2.5
 
@@ -56,7 +75,7 @@ Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito
 ## Cómo funciona
 
 1. El `init` original de Android se conserva dentro del ramdisk como `/init.android`, y se sustituye por `rd/init` con BusyBox estático (`/sbin/busybox_hybrid`) y el menú táctil (`/bin/bootmenu`).
-2. En **modo cargador** (`androidboot.mode=charger`) no muestra el menú ni espera: aplica el ahorro de energía extremo y pasa directo al cargador de Android.
+2. En **modo cargador** (`androidboot.mode=charger`) no muestra el menú: aplica el ahorro de energía extremo y muestra la **pantalla de carga personalizada** v2.6 (`/bin/bootmenu --charger`). Si esta no puede abrir la pantalla, pasa al cargador original de Android.
 3. Busca imágenes Linux (`debian.img` primero; si no existe, la primera `*.img` en orden alfabético) en este orden:
    - **1. Almacenamiento interno (`userdata`, `f2fs`):** `/sdcard/linux/` en Android (`/data/media/0/linux/` en `/dev/block/rknand_userdata`), y como comprobación secundaria `/data/linux/`.
    - **2. microSD FAT32:** carpeta `/linux/` en la microSD.
@@ -79,14 +98,14 @@ Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito
 ## Contenido del repositorio
 
 ```
-build.py                 arma boot_hybrid_lanix_v2.5.img a partir del boot.img de fábrica
-rd/init                  script de arranque híbrido v2.5 (reemplaza a /init)
+build.py                 arma boot_hybrid_lanix_v2.6.img a partir del boot.img de fábrica
+rd/init                  script de arranque híbrido v2.6 (reemplaza a /init)
 bootmenu/bootmenu.c      menú táctil nativo en C99 (DRM/KMS /dev/dri/card0 + /dev/fb0 + evdev)
 bootmenu/Makefile        compilación ARMv7 estática, pruebas unitarias y capturas PNG
 screenshots/             capturas 1024x600 renderizadas por bootmenu
 ```
 
-> Los archivos de fábrica (`boot.img`, kernel, ramdisk original) **no se incluyen** en este repositorio. La imagen ya compilada y verificada está en [Releases v2.5](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.5).
+> Los archivos de fábrica (`boot.img`, kernel, ramdisk original) **no se incluyen** en este repositorio. La imagen ya compilada y verificada está en [Releases v2.6](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.6).
 
 ## Instalación
 
@@ -99,15 +118,15 @@ screenshots/             capturas 1024x600 renderizadas por bootmenu
    - Con RKDevTool en la PC (modo Loader): lee la partición `boot` y guárdala como `boot_original.img`.
    - Copia el respaldo a tu PC.
 
-2. **Descarga `boot_hybrid_lanix_v2.5.img`** desde [Releases v2.5](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.5) y verifica su SHA-256:
+2. **Descarga `boot_hybrid_lanix_v2.6.img`** desde [Releases v2.6](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.6) y verifica su SHA-256:
    ```
-   10e91b65298df55f435dfe9109ebe423d11f9dcd171529eeb7ea05bcf3c5483c  boot_hybrid_lanix_v2.5.img
+   fdde52857c8f800db4c718d7940482d829a5efa563740fc66975e8eb3b149861  boot_hybrid_lanix_v2.6.img
    ```
 
-3. **Flashea `boot_hybrid_lanix_v2.5.img` en la partición `boot`:**
-   - Con TWRP: *Install* → *Install Image* → elige `boot_hybrid_lanix_v2.5.img` → partición **Boot**. O en la terminal de TWRP:
+3. **Flashea `boot_hybrid_lanix_v2.6.img` en la partición `boot`:**
+   - Con TWRP: *Install* → *Install Image* → elige `boot_hybrid_lanix_v2.6.img` → partición **Boot**. O en la terminal de TWRP:
      ```sh
-     dd if=/external_sd/boot_hybrid_lanix_v2.5.img of=/dev/block/rknand_boot
+     dd if=/external_sd/boot_hybrid_lanix_v2.6.img of=/dev/block/rknand_boot
      ```
    - Con RKDevTool: carga la imagen en la fila **boot** (la partición `boot` empieza en el offset `0x00020000`) y pulsa *Run*.
 
@@ -158,6 +177,7 @@ screenshots/             capturas 1024x600 renderizadas por bootmenu
 - **La imagen debe ir dentro de `/sdcard/linux/` (interno) o `/linux/` (microSD):** si la copias en la raíz, no se detecta.
 - **Pantalla / táctil:** el menú táctil fue diseñado para la pantalla LVDS 1024×600 y el controlador táctil `gslX680-d708` de la Lanix E7; si el táctil no respondiera, puedes usar **Vol+/Vol−/Power** o dejar que la cuenta regresiva de 5 segundos arranque el sistema por defecto.
 - **Modo cargador:** el ahorro de energía en la pantalla de carga apagada (`charger`) no se ha medido todavía con un consumo detallado; la carga sigue funcionando por hardware.
+- **Pantalla de carga v2.6:** la corrección de la cuenta regresiva al reconectar el cargador se verificó con simulación en PC; falta probarla en la tablet. Después de apagarse por desconexión, la tablet puede necesitar el botón Power o reconectar el cargador para volver a encender.
 - Si la batería o el puerto microUSB de la tablet fallan durante un flasheo, puede ser necesario recuperar la tablet por modo **Loader/Maskrom** con RKDevTool.
 - Si Linux no arranca, revisa `lanix_boot.log` en `/sdcard/lanix_boot.log` (almacenamiento interno) o en la raíz de la microSD.
 
