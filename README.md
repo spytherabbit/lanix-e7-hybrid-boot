@@ -10,7 +10,7 @@ Imagen de arranque **híbrida con menú táctil estilo GRUB** para la **Lanix Il
 Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito en C puro sobre **DRM/KMS `/dev/dri/card0`**, con respaldo `/dev/fb0`) con una cuenta regresiva de **5 segundos** para elegir entre **Linux** o **Android**, sin reflashear.
 
 - **Licencia:** MIT (`LICENSE`)
-- **Versión estable actual:** [v2.6](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.6) (anteriores: [v2.5](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.5), [v2.1](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.1) *(pre-release: menú DRM, sin táctil)* y [v1.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0))
+- **Versión estable actual:** [v2.6](https://github.com/spytherabbit/lanix-e7-hybrid-boot/releases/tag/v2.6) (anteriores: [v2.5](https://github.com/spytherabbit/lanix-e7-hybrid-boot/releases/tag/v2.5), [v2.1](https://github.com/spytherabbit/lanix-e7-hybrid-boot/releases/tag/v2.1) *(pre-release: menú DRM, sin táctil)* y [v1.0](https://github.com/spytherabbit/lanix-e7-hybrid-boot/releases/tag/v1.0))
 
 ## Capturas del menú táctil (1024×600)
 
@@ -105,12 +105,12 @@ bootmenu/Makefile        compilación ARMv7 estática, pruebas unitarias y captu
 screenshots/             capturas 1024x600 renderizadas por bootmenu
 ```
 
-> Los archivos de fábrica (`boot.img`, kernel, ramdisk original) **no se incluyen** en este repositorio. La imagen ya compilada y verificada está en [Releases v2.6](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.6).
+> Los archivos de fábrica (`boot.img`, kernel, ramdisk original) **no se incluyen** en este repositorio. La imagen ya compilada y verificada está en [Releases v2.6](https://github.com/spytherabbit/lanix-e7-hybrid-boot/releases/tag/v2.6).
 
 ## Instalación
 
 1. **Respalda primero tu partición `boot` original.**
-   - Con TWRP ([lanix-e7-twrp](https://github.com/wImao/lanix-e7-twrp)): en la terminal de TWRP
+   - Con TWRP ([lanix-e7-twrp](https://github.com/spytherabbit/lanix-e7-twrp)): en la terminal de TWRP
      ```sh
      dd if=/dev/block/rknand_boot of=/external_sd/boot_original.img
      ```
@@ -118,7 +118,7 @@ screenshots/             capturas 1024x600 renderizadas por bootmenu
    - Con RKDevTool en la PC (modo Loader): lee la partición `boot` y guárdala como `boot_original.img`.
    - Copia el respaldo a tu PC.
 
-2. **Descarga `boot_hybrid_lanix_v2.6.img`** desde [Releases v2.6](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.6) y verifica su SHA-256:
+2. **Descarga `boot_hybrid_lanix_v2.6.img`** desde [Releases v2.6](https://github.com/spytherabbit/lanix-e7-hybrid-boot/releases/tag/v2.6) y verifica su SHA-256:
    ```
    fdde52857c8f800db4c718d7940482d829a5efa563740fc66975e8eb3b149861  boot_hybrid_lanix_v2.6.img
    ```
@@ -183,6 +183,6 @@ screenshots/             capturas 1024x600 renderizadas por bootmenu
 
 ## Proyectos relacionados
 
-- [lanix-e7-debian](https://github.com/wImao/lanix-e7-debian) — Debian 12 para Lanix Ilium Pad E7 (SD)
-- [lanix-e7-twrp](https://github.com/wImao/lanix-e7-twrp) — TWRP 8.1 para Lanix Ilium Pad E7
-- [lanix-shell](https://github.com/wImao/lanix-shell) — launcher táctil para Debian en la Lanix E7
+- [lanix-e7-debian](https://github.com/spytherabbit/lanix-e7-debian) — Debian 12 para Lanix Ilium Pad E7 (SD)
+- [lanix-e7-twrp](https://github.com/spytherabbit/lanix-e7-twrp) — TWRP 8.1 para Lanix Ilium Pad E7
+- [lanix-shell](https://github.com/spytherabbit/lanix-shell) — launcher táctil para Debian en la Lanix E7
