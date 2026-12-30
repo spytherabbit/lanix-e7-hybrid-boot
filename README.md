@@ -186,3 +186,15 @@ screenshots/             capturas 1024x600 renderizadas por bootmenu
 - [lanix-e7-debian](https://github.com/spytherabbit/lanix-e7-debian) — Debian 12 para Lanix Ilium Pad E7 (SD)
 - [lanix-e7-twrp](https://github.com/spytherabbit/lanix-e7-twrp) — TWRP 8.1 para Lanix Ilium Pad E7
 - [lanix-shell](https://github.com/spytherabbit/lanix-shell) — launcher táctil para Debian en la Lanix E7
+
+## Hecho con Grok Bot
+
+Este proyecto se desarrolló con la ayuda del asistente de inteligencia artificial **Grok Bot**. **spytherabbit** dirigió el trabajo: aportó las ideas y los requisitos, hizo las pruebas en el hardware real y decidió la clasificación de las versiones.
+
+### Créditos
+
+- **Kernel Linux 4.4.103 de fábrica** y el formato de imagen de arranque de **Rockchip** (RK3126C), sobre los que se construye la imagen híbrida.
+- **Android**: el arranque de fábrica de Android al que se cede el control cuando no hay Linux en la microSD.
+- **DRM/KMS** del kernel Linux: interfaz gráfica usada por el menú táctil `/bin/bootmenu`.
+- Fuente bitmap 8×8 del menú: `font8x8_basic`.
+- El descargo de responsabilidad del inicio es una adaptación del aviso clásico de la comunidad Android/XDA ("…ni guerras termonucleares…").
